@@ -34,13 +34,68 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 # Le motif approx_* couvre aussi les fichiers *_loop.csv (version itérative)
-PATTERNS = ("approx_n*_delta*_eps*_*.csv", "exact_n*_*.csv", "min_lorenz*_n*_eps*_*.csv")
+EXACT_PATTERNS = ("exact_n*_*.csv", "exact_warm_start_n*_*.csv")
+PATTERNS = ("approx_n*_delta*_eps*_*.csv", *EXACT_PATTERNS, "min_lorenz*_n*_eps*_*.csv",
+            "min_sum_n*_*.csv")
 # instance_tag : famille d'instances (sous-dossier : uniform, double_uniform_coef1, heterogene_...)
 CONFIG_KEYS = ["method", "instance_tag", "w_type", "n", "delta", "eps"]
 INSTANCE_KEYS = CONFIG_KEYS + ["seed", "instance"]
 MATCH_KEYS = ["instance_tag", "w_type", "n", "seed", "instance"]   # pour retrouver l'exact d'une instance
 EXACT_METHOD = "exact"
+WARM_START_METHOD = "exact_warm_start"          # exact (Gurobi) démarré depuis une solution
+EXACT_METHODS = (EXACT_METHOD, WARM_START_METHOD)  # servent tous deux de référence
 DEFAULT_TAG = "uniform"   # fichiers écrits avant les sous-dossiers par famille
+# Méthodes de génération des coûts, dans l'ordre des sorties. Celles sans paramètre (uniform,
+# same) ont pour nom de famille leur propre nom ; les autres ajoutent leurs paramètres.
+GEN_INST_ORDER = ("uniform", "same", "double_uniform", "heterogene", "2_aff")
+SIMPLE_GEN_INSTS = ("uniform", "same")
+GEN_COLS = ["gen_inst", "factors", "prop", "coef", "k_heavy"]
+
+
+def parse_instance_tag(tag):
+    """
+    Nom de famille d'instances (sous-dossier écrit par ordered_opt.py / min_lorenz.py)
+    -> paramètres de génération des coûts :
+        "uniform"                           -> gen_inst="uniform"
+        "double_uniform_coef1"              -> gen_inst="double_uniform", coef=1.0
+        "heterogene_f1-2-4_p0.8-0.15-0.05"  -> gen_inst="heterogene", factors="1-2-4",
+                                               prop="0.8-0.15-0.05"
+        "2_aff_k1"                          -> gen_inst="2_aff", k_heavy=1
+    Une famille inconnue garde son nom comme gen_inst.
+    """
+    tag = str(tag)
+    out = {"gen_inst": tag, "factors": "", "prop": "", "coef": np.nan, "k_heavy": np.nan}
+    if tag in SIMPLE_GEN_INSTS:
+        out["gen_inst"] = tag
+    elif tag.startswith("double_uniform_coef"):
+        out["gen_inst"] = "double_uniform"
+        try:
+            out["coef"] = float(tag[len("double_uniform_coef"):])
+        except ValueError:
+            pass
+    elif tag.startswith("heterogene_f"):
+        f, _, p = tag[len("heterogene_f"):].partition("_p")
+        out.update(gen_inst="heterogene", factors=f, prop=p)
+    elif tag.startswith("2_aff_k"):
+        out["gen_inst"] = "2_aff"
+        try:
+            out["k_heavy"] = int(tag[len("2_aff_k"):])
+        except ValueError:
+            pass
+    return out
+
+
+def is_family(tag):
+    """True si tag est un nom de famille d'instances reconnu (uniform, double_uniform_coef..., heterogene_f...)."""
+    tag = str(tag)
+    return tag in SIMPLE_GEN_INSTS or tag.startswith(("double_uniform_coef", "heterogene_f", "2_aff_k"))
+
+
+def family_order(tag):
+    """Clé de tri des familles : uniform, double_uniform, heterogene, puis les autres."""
+    gen = parse_instance_tag(tag)["gen_inst"]
+    rank = GEN_INST_ORDER.index(gen) if gen in GEN_INST_ORDER else len(GEN_INST_ORDER)
+    return (rank, str(tag))
 LOOP_SUFFIX = "_loop"   # version itérative de ordered_opt.py (--loop)
 CHEN_PREFIX = "chen_appendixC"
 # Suffixe(s) _alpha... en fin de nom ("chen_appendixC_alpha", "chen_appendixC_alpha_alpha0.5", ...)
@@ -75,6 +130,11 @@ def method_name(base, alpha):
 RAW_LABELS = {
     "method": "Méthode",
     "instance_tag": "Famille d'instances",
+    "gen_inst": "Génération des coûts",
+    "factors": "Facteurs (hétérogène)",
+    "prop": "Proportions (hétérogène)",
+    "coef": "Coef (double uniforme)",
+    "k_heavy": "k agents lourds (2 affectations)",
     "w_type": "Poids",
     "n": "n",
     "delta": "delta",
@@ -92,6 +152,7 @@ RAW_LABELS = {
     "ratio_bound_low": "Ratio ≥",
     "ratio_bound_high": "Ratio ≤ (garanti)",
     "same_instance": "Même instance que l'exact",
+    "min_sum_value": "Somme des coûts (min-somme)",
     "num_t": "Nb vecteurs t",
     "p": "p (|POS|)",
     "nb_sols": "Nb solutions distinctes",
@@ -100,6 +161,7 @@ RAW_LABELS = {
     "time_limit_total_s": "Budget total (s)",
     "n_workers": "Nb workers",
     "guarantee": "Garantie (1+δ)(1+2ε)",
+    "source_dir": "Dossier de résultats",
     "assignment": "Affectation",
 }
 
@@ -112,9 +174,25 @@ TIMEOUT_FILL = PatternFill("solid", start_color="FCE4D6")
 # Lecture
 # ---------------------------------------------------------------------------
 
-def load_results(results_dir="../results/assignment", patterns=PATTERNS):
+def _as_dirs(results):
+    """Un dossier (str) ou plusieurs (liste, tuple) -> liste de dossiers."""
+    return [results] if isinstance(results, (str, os.PathLike)) else list(results)
+
+
+def is_dirs(results):
+    """True si results désigne un ou plusieurs dossiers (et non un DataFrame déjà chargé)."""
+    return isinstance(results, (str, os.PathLike, list, tuple))
+
+
+def load_results(results_dir="../results/assignment", patterns=PATTERNS, exact=None):
     """
-    Charge et concatène tous les CSV de résultats d'un dossier.
+    Charge et concatène tous les CSV de résultats d'un ou plusieurs dossiers.
+
+    results_dir peut être une liste de dossiers, par exemple
+    ["../results/assignment", "../results/assignment_ordi"] : chacun est lu récursivement,
+    et la famille d'instances se déduit du sous-dossier relatif à chaque dossier. Si une
+    même ligne (configuration, graine, instance) figure dans plusieurs dossiers, celle du
+    dernier dossier de la liste est gardée.
 
     Les doublons (même configuration, graine et instance, par exemple après une
     reprise) sont supprimés en gardant la dernière ligne écrite. Dans les fichiers sans
@@ -123,22 +201,41 @@ def load_results(results_dir="../results/assignment", patterns=PATTERNS):
     """
     # Recherche récursive : les résultats sont rangés par famille d'instances
     # (results_dir/uniform/, results_dir/heterogene_.../, ...), les anciens à la racine.
-    files = sorted({f for p in patterns
-                    for f in glob.glob(os.path.join(results_dir, "**", p), recursive=True)})
+    roots = _as_dirs(results_dir)
+    for root in roots:
+        if not os.path.isdir(root):
+            raise FileNotFoundError(f"Dossier de résultats introuvable : {os.path.abspath(root)}")
+    files = []   # (dossier racine, fichier), dans l'ordre des dossiers donnés
+    for root in roots:
+        files += [(root, f) for f in sorted({f for p in patterns
+                  for f in glob.glob(os.path.join(root, "**", p), recursive=True)})]
     if not files:
-        raise FileNotFoundError(f"Aucun fichier de résultats ({', '.join(patterns)}) dans {results_dir}")
+        raise FileNotFoundError(f"Aucun fichier de résultats ({', '.join(patterns)}) dans "
+                                f"{', '.join(map(str, roots))}")
 
     frames = []
-    for f in files:
+    for root, f in files:
         df = pd.read_csv(f)
         df["source_file"] = os.path.basename(f)
+        df["source_dir"] = os.path.basename(os.path.normpath(root))
         # Famille d'instances : colonne du CSV, sinon nom du sous-dossier, sinon "uniform"
-        folder = os.path.relpath(os.path.dirname(f), results_dir)
+        folder = os.path.relpath(os.path.dirname(f), root)
         tag = DEFAULT_TAG if folder in (".", "") else folder.replace(os.sep, "/")
         if "instance_tag" not in df.columns:
             df["instance_tag"] = tag
         else:
-            df["instance_tag"] = df["instance_tag"].fillna(tag)
+            # Valeur absente ou qui n'est pas un nom de famille ("same"...) : nom du sous-dossier
+            bad = df["instance_tag"].notna() & ~df["instance_tag"].map(is_family)
+            if bad.any():
+                print(f"ATTENTION : {f} : instance_tag = "
+                      f"{', '.join(map(str, df.loc[bad, 'instance_tag'].unique()))} n'est pas une "
+                      f"famille d'instances ; famille déduite du dossier : {tag}", flush=True)
+            df["instance_tag"] = df["instance_tag"].where(df["instance_tag"].notna() & ~bad, tag)
+            # Famille valide mais différente du sous-dossier : on garde la colonne du CSV
+            other = df.loc[df["instance_tag"] != tag, "instance_tag"].unique()
+            if folder not in (".", "") and len(other):
+                print(f"ATTENTION : {f} est rangé dans {tag}/ mais instance_tag = "
+                      f"{', '.join(map(str, other))} ; famille du CSV conservée", flush=True)
         frames.append(df)
     df = pd.concat(frames, ignore_index=True)
 
@@ -153,6 +250,12 @@ def load_results(results_dir="../results/assignment", patterns=PATTERNS):
     fix = from_loop_file & df["method"].notna() & ~method.str.endswith(LOOP_SUFFIX)
     df.loc[fix, "method"] = method[fix] + LOOP_SUFFIX
     df = _normalize_alpha(df)
+    df = _fill_generation(df)
+    # Exact avec warm start : méthode à part (ses temps diffèrent), mais aussi référence exacte
+    warm = df["source_file"].str.startswith("exact_warm_start")
+    if "warm_start" in df.columns:
+        warm |= df["warm_start"].astype(str).str.lower().isin(["true", "1", "1.0"])
+    df.loc[warm & (df["method"] == EXACT_METHOD), "method"] = WARM_START_METHOD
     # Fichiers écrits par d'anciennes versions, sans colonne 'status' : ces versions n'avaient
     # pas de limite de temps et n'écrivaient une ligne qu'une fois l'instance terminée, donc
     # une ligne avec une valeur est une instance terminée.
@@ -166,7 +269,27 @@ def load_results(results_dir="../results/assignment", patterns=PATTERNS):
 
     keys = [k for k in INSTANCE_KEYS if k in df.columns]
     df = df.drop_duplicates(subset=keys, keep="last")
-    return sort_results(add_exact_reference(df))
+    return sort_results(add_exact_reference(df, exact))
+
+
+def _fill_generation(df):
+    """
+    Colonnes gen_inst / factors / prop / coef : celles du CSV quand elles sont remplies, sinon
+    déduites du nom de la famille (instance_tag). Les valeurs vides des CSV (factors="" pour
+    une famille uniforme...) sont mises à NaN pour ne pas créer de colonnes vides dans Excel.
+    """
+    parsed = pd.DataFrame([parse_instance_tag(t) for t in df["instance_tag"]], index=df.index)
+    for col in GEN_COLS:
+        if col not in df.columns:
+            df[col] = np.nan
+    # gen_inst inconnu dans le CSV ("same"...) : toutes les colonnes viennent de la famille
+    unknown = df["gen_inst"].notna() & ~df["gen_inst"].isin(GEN_INST_ORDER)
+    def blank_to_nan(col):   # "" -> NaN, sans le FutureWarning de pandas sur replace()
+        return col.mask(col.astype(str) == "")
+    for col in GEN_COLS:
+        cur = blank_to_nan(df[col]).mask(unknown)
+        df[col] = cur.where(cur.notna(), blank_to_nan(parsed[col]))
+    return df
 
 
 def _normalize_alpha(df):
@@ -199,7 +322,71 @@ def _normalize_alpha(df):
     return df
 
 
-def add_exact_reference(df):
+def load_exact_results(results="../results/assignment", tol=1e-6, verbose=True):
+    """
+    Résultats exacts (Gurobi), une ligne par instance, pour calculer les ratios des autres méthodes.
+
+    results     dossier de résultats (lu récursivement : exact_n*.csv et exact_warm_start_n*.csv)
+                ou DataFrame déjà chargé par load_results
+    Plusieurs exécutions exactes d'une même instance (avec et sans warm start, reprises...)
+    sont combinées :
+        exact_value         optimum prouvé (une exécution au statut 'completed'), sinon NaN
+        exact_lower_bound   meilleure borne inférieure prouvée (= l'optimum s'il est connu)
+        exact_upper_bound   meilleure solution trouvée (= l'optimum s'il est connu)
+        exact_status        'completed' si l'optimum est prouvé, sinon le statut d'une exécution
+        exact_runs          nombre d'exécutions exactes trouvées
+    Colonnes de rapprochement : MATCH_KEYS (famille, poids, n, graine, instance) et instance_hash.
+    Si deux exécutions terminées donnent des optimums différents (écart relatif > tol), ou des
+    empreintes différentes, un avertissement est affiché.
+    """
+    if is_dirs(results):
+        df = load_results(results, patterns=EXACT_PATTERNS, exact=pd.DataFrame())
+    else:
+        df = results
+    cols = MATCH_KEYS + ["instance_hash", "exact_value", "exact_lower_bound",
+                         "exact_upper_bound", "exact_status", "exact_runs"]
+    ex = df[df["method"].isin(EXACT_METHODS)].copy()
+    if ex.empty:
+        return pd.DataFrame(columns=cols)
+    for col in ("instance_hash", "lower_bound"):
+        if col not in ex:
+            ex[col] = np.nan
+    ex["seed"] = ex["seed"].fillna(0)
+    done = ex["status"] == "completed"
+    ex["_opt"] = ex["best_value"].where(done)
+    ex["_lb"] = ex["lower_bound"].where(ex["lower_bound"].notna(), ex["_opt"])
+
+    g = ex.groupby(MATCH_KEYS, dropna=False, sort=False)
+    ref = g.agg(instance_hash=("instance_hash", "first"),
+                exact_value=("_opt", "min"),
+                _opt_max=("_opt", "max"),
+                exact_lower_bound=("_lb", "max"),
+                exact_upper_bound=("best_value", "min"),
+                exact_runs=("best_value", "size"),
+                _n_hash=("instance_hash", "nunique"),
+                _status=("status", "last")).reset_index()
+    known = ref["exact_value"].notna()
+    ref["exact_status"] = ref["_status"].where(~known, "completed")
+    ref.loc[known, "exact_lower_bound"] = ref.loc[known, "exact_value"]
+    ref.loc[known, "exact_upper_bound"] = ref.loc[known, "exact_value"]
+
+    if verbose:
+        gap = (ref["_opt_max"] - ref["exact_value"]) / ref["exact_value"].abs().clip(lower=1e-12)
+        disagree = ref[gap > tol]
+        if len(disagree):
+            print(f"ATTENTION : {len(disagree)} instance(s) dont les exécutions exactes terminées "
+                  f"donnent des optimums différents (le plus petit est retenu) :", flush=True)
+            print(disagree[MATCH_KEYS + ["exact_value", "_opt_max"]].to_string(index=False), flush=True)
+        conflict = ref[ref["_n_hash"] > 1]
+        if len(conflict):
+            print(f"ATTENTION : {len(conflict)} instance(s) avec des empreintes différentes selon "
+                  f"l'exécution exacte (instances différentes sous le même numéro ?)", flush=True)
+        print(f"Référence exacte : {len(ref)} instance(s), dont {int(known.sum())} avec optimum prouvé",
+              flush=True)
+    return ref[cols]
+
+
+def add_exact_reference(df, exact=None):
     """
     Compare chaque ligne aux résultats exacts (Gurobi) de la même instance.
 
@@ -215,6 +402,11 @@ def add_exact_reference(df):
 
     Les bornes sont disponibles même quand l'exact a atteint la limite de temps. Si les
     empreintes des deux lignes diffèrent, rien n'est calculé.
+
+    exact   référence renvoyée par load_exact_results (ou un dossier de résultats) ; par
+            défaut, elle est construite à partir des lignes exactes de df. Chaque ligne est
+            rapprochée de l'exact par son empreinte instance_hash quand elle en a une, sinon
+            par (famille, poids, n, graine, instance).
     """
     df = df.copy()
     for col in ("exact_value", "ratio_to_exact", "exact_lower_bound", "exact_upper_bound",
@@ -222,26 +414,39 @@ def add_exact_reference(df):
         df[col] = np.nan
     df["same_instance"] = ""
 
-    exact = df[df["method"] == EXACT_METHOD].drop_duplicates(subset=MATCH_KEYS, keep="last")
+    df["best_value"] = pd.to_numeric(df["best_value"], errors="coerce")
+    if exact is None:
+        exact = load_exact_results(df, verbose=False)
+    elif is_dirs(exact):
+        exact = load_exact_results(exact)
+    elif "method" in exact.columns:   # lignes de résultats brutes : une référence par instance
+        exact = load_exact_results(exact, verbose=False)
     if exact.empty:
         return df
 
-    completed = exact["status"] == "completed"
-    lb = exact["lower_bound"] if "lower_bound" in exact else pd.Series(np.nan, index=exact.index)
-    lb = lb.where(lb.notna(), exact["best_value"].where(completed))  # anciennes lignes sans borne
-    ref = pd.DataFrame({
-        **{k: exact[k] for k in MATCH_KEYS},
-        "_exact_value": exact["best_value"].where(completed),
-        "_exact_lb": lb,
-        "_exact_ub": exact["best_value"],
-        "_exact_hash": exact["instance_hash"] if "instance_hash" in exact else np.nan,
-    })
-    merged = df.merge(ref, on=MATCH_KEYS, how="left")
+    ref = exact.rename(columns={"exact_value": "_exact_value", "exact_lower_bound": "_exact_lb",
+                                "exact_upper_bound": "_exact_ub", "instance_hash": "_exact_hash"})
+    ref = ref[MATCH_KEYS + ["_exact_value", "_exact_lb", "_exact_ub", "_exact_hash"]]
+    if "seed" not in df:
+        df["seed"] = np.nan
+    df["_seed_key"] = df["seed"].fillna(0)
+    keys = [k if k != "seed" else "_seed_key" for k in MATCH_KEYS]
+    merged = df.merge(ref.rename(columns={"seed": "_seed_key"}), on=keys, how="left").drop(columns="_seed_key")
+
+    # Rapprochement par empreinte, prioritaire : il ne dépend ni du dossier ni du numéro
+    if "instance_hash" in merged:
+        by_hash = ref.dropna(subset=["_exact_hash"]).drop_duplicates("_exact_hash").set_index("_exact_hash")
+        h = merged["instance_hash"]
+        use = h.notna() & h.isin(by_hash.index) & (merged["_exact_hash"] != h)
+        for col in ("_exact_value", "_exact_lb", "_exact_ub"):
+            merged.loc[use, col] = h[use].map(by_hash[col])
+        merged.loc[use, "_exact_hash"] = h[use]
 
     has_ref = merged["_exact_lb"].notna() | merged["_exact_ub"].notna()
     both = merged["instance_hash"].notna() & merged["_exact_hash"].notna() \
         if "instance_hash" in merged else pd.Series(False, index=merged.index)
-    same = ~both | (merged["instance_hash"] == merged["_exact_hash"])
+    same = ~both | (merged["instance_hash"] == merged["_exact_hash"]) \
+        if "instance_hash" in merged else pd.Series(True, index=merged.index)
     merged.loc[has_ref & both, "same_instance"] = np.where(same[has_ref & both], "oui", "NON")
     merged.loc[has_ref & ~both, "same_instance"] = "non vérifiable"
 
@@ -269,7 +474,12 @@ def sort_results(df):
     df = df.copy()
     df["_inst_order"] = df["instance"].map(_natural_key).map(
         lambda parts: tuple((0, p, "") if isinstance(p, int) else (1, 0, p) for p in parts))
-    df = df.sort_values(keys + ["_inst_order"], na_position="first").drop(columns="_inst_order")
+    sort_keys = keys + ["_inst_order"]
+    if "instance_tag" in df.columns:   # familles dans l'ordre uniform, double_uniform, heterogene
+        df["_fam_order"] = df["instance_tag"].map(family_order)
+        sort_keys = ["_fam_order"] + [k for k in sort_keys if k != "instance_tag"]
+    df = df.sort_values(sort_keys, na_position="first").drop(
+        columns=[c for c in ("_inst_order", "_fam_order") if c in df.columns])
     return df.reset_index(drop=True)
 
 
@@ -331,6 +541,8 @@ def summarize(df, nb_instances=None):
             if col in g and g[col].notna().any():
                 row[f"{label} moy."] = g[col].mean()
                 row[f"{label} max"] = g[col].max()
+        for col in GEN_COLS:
+            row[RAW_LABELS[col]] = _first(g, col)
         row["p (|POS|)"] = _first(g, "p")
         row["Garantie (1+δ)(1+2ε)"] = _first(g, "guarantee")
         row["Budget total (s)"] = _first(g, "time_limit_total_s")
@@ -338,6 +550,17 @@ def summarize(df, nb_instances=None):
         rows.append(row)
 
     summary = pd.DataFrame(rows).dropna(axis=1, how="all")
+    # Ordre : génération des coûts, poids, n, puis méthode (exact, min-somme, Chen, Min-Lorenz)
+    method_rank = {"exact": 0, WARM_START_METHOD: 0.5, "min_sum": 1, "min_lorenz": 3, "min_lorenz_v2": 4}
+    order = pd.DataFrame({
+        "f": summary["instance_tag"].map(family_order),
+        "w": summary["w_type"].astype(str),
+        "n": summary["n"],
+        "m": summary["method"].map(lambda m: method_rank.get(
+            m, 2 if str(m).startswith(CHEN_PREFIX) else 9)),
+        "name": summary["method"].astype(str),
+    })
+    summary = summary.loc[order.sort_values(["f", "w", "n", "m", "name"]).index].reset_index(drop=True)
     return summary.rename(columns={k: RAW_LABELS[k] for k in CONFIG_KEYS})
 
 
@@ -419,6 +642,30 @@ def export_raw(df, out_dir="../results/excel/raw", include_assignment=True):
     return paths
 
 
+def _sheet_name(tag, w_type, existing):
+    """Nom d'onglet Excel (31 caractères max, sans []:*?/\\) unique pour (famille, poids)."""
+    p = parse_instance_tag(tag)
+    short = {"uniform": "unif", "double_uniform": "dunif", "heterogene": "hetero"}.get(
+        p["gen_inst"], str(p["gen_inst"]))
+    if p["gen_inst"] == "double_uniform" and pd.notna(p["coef"]):
+        short += f" c{p['coef']:g}"
+    elif p["gen_inst"] == "heterogene":
+        short += f" f{p['factors']} p{p['prop']}"
+    elif p["gen_inst"] == "2_aff" and pd.notna(p["k_heavy"]):
+        short = f"2aff k{int(p['k_heavy'])}"
+    w = str(w_type).replace("_weights", "")
+    name = f"{w} - {short}"        # le type de poids d'abord : c'est la partie courte
+    for ch in '[]:*?/\\':
+        name = name.replace(ch, "-")
+    name = name[:31]
+    base, k = name, 2
+    while name in existing:
+        suffix = f" ({k})"
+        name = base[:31 - len(suffix)] + suffix
+        k += 1
+    return name
+
+
 def export_summary(df, out_path="../results/excel/summary_all.xlsx", per_config_dir=None,
                    nb_instances=30):
     """
@@ -427,9 +674,14 @@ def export_summary(df, out_path="../results/excel/summary_all.xlsx", per_config_
     """
     summary = summarize(df, nb_instances)
     sheets = {"Toutes configurations": summary}
-    if summary[RAW_LABELS["w_type"]].nunique() > 1:
-        for w_type, g in summary.groupby(RAW_LABELS["w_type"]):
-            sheets[str(w_type)] = g
+    fam, wl = RAW_LABELS["instance_tag"], RAW_LABELS["w_type"]
+    combos = summary[[fam, wl]].drop_duplicates()
+    if len(combos) > 1:   # un onglet par (génération des coûts, poids)
+        combos = sorted(combos.itertuples(index=False, name=None),
+                        key=lambda c: (family_order(c[0]), str(c[1])))
+        for tag, w_type in combos:
+            g = summary[(summary[fam] == tag) & (summary[wl] == w_type)]
+            sheets[_sheet_name(tag, w_type, sheets)] = g
     paths = [_write_excel(sheets, out_path)]
 
     if per_config_dir:
@@ -444,8 +696,9 @@ def export_summary(df, out_path="../results/excel/summary_all.xlsx", per_config_
 
 
 def export_all(results_dir="../results/assignment", out_dir="../results/excel", nb_instances=30,
-               summary_per_config=False, include_assignment=True):
-    df = load_results(results_dir)
+               summary_per_config=False, include_assignment=True, exact_dir=None):
+    exact = load_exact_results(exact_dir) if exact_dir else None
+    df = load_results(results_dir, exact=exact)
     raw = export_raw(df, os.path.join(out_dir, "raw"), include_assignment=include_assignment)
     summ = export_summary(df, os.path.join(out_dir, "summary_all.xlsx"), nb_instances=nb_instances,
                           per_config_dir=os.path.join(out_dir, "summary") if summary_per_config else None)
@@ -461,7 +714,8 @@ def export_all(results_dir="../results/assignment", out_dir="../results/excel", 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Export des résultats vers Excel")
-    parser.add_argument("--results-dir", default="../results/assignment")
+    parser.add_argument("--results-dir", nargs="+", default=["../results/assignment"],
+                        help="un ou plusieurs dossiers de résultats, lus récursivement")
     parser.add_argument("--out-dir", default="../results/excel")
     parser.add_argument("--summary-per-config", action="store_true",
                         help="écrit aussi un fichier de résumé par configuration")
@@ -469,7 +723,9 @@ if __name__ == "__main__":
                         help="instances prévues par configuration ; 0 : celles trouvées")
     parser.add_argument("--no-assignment", action="store_true",
                         help="n'inclut pas la colonne d'affectation dans les fichiers bruts")
+    parser.add_argument("--exact-dir", nargs="+", default=None,
+                        help="dossier des résultats exacts, s'ils ne sont pas dans --results-dir")
     args = parser.parse_args()
 
-    export_all(args.results_dir, args.out_dir, summary_per_config=args.summary_per_config,
+    export_all(args.results_dir, args.out_dir, exact_dir=args.exact_dir, summary_per_config=args.summary_per_config,
                include_assignment=not args.no_assignment, nb_instances=args.nb_instances or None)

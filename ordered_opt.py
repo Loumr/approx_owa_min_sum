@@ -10,7 +10,7 @@ import scipy.optimize as opt
 import pandas as pd
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from instance_generator import (COEF, FACTORS, GEN_INST, PROP, _fmt_list, generate_instances_by_type, instance_tag)
+from instance_generator import (COEF, FACTORS, GEN_INST, K_HEAVY, PROP, _fmt_list, generate_instances_by_type, instance_tag)
 
 from itertools import combinations_with_replacement
 
@@ -443,7 +443,7 @@ def solve_one(instance, delta, eps, deadline, loop=False, alpha=0.0):
 def test_approx_assign(n, delta, eps, w_type, nb_instances, save=True, seed=0,
                        results_dir="../results/assignment", save_solutions=True,
                        n_workers=None, time_limit=None, rerun="unfinished", loop=False, alpha=0.0, gen_inst="uniform",
-                       factors=FACTORS, prop=PROP, coef=COEF):
+                       factors=FACTORS, prop=PROP, coef=COEF, k=K_HEAVY):
     tag = instance_tag(gen_inst, factors, prop, coef)  # also validates gen_inst
     path = results_path(results_dir, n, delta, eps, w_type, loop, alpha, tag)
     done = set()

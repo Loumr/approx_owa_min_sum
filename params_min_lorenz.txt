@@ -1,4 +1,8 @@
-exact 80
-exact 100
-exact 150
-exact 200
+exact 60 0 uniform
+exact 80 0 uniform
+
+
+
+
+
+

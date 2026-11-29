@@ -6,3 +6,4 @@ OAR.*.stdout
 __pycache__/
 params.txt
 params2.txt
+*.ps1

@@ -34,7 +34,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import linear_sum_assignment
 
-from instance_generator import (COEF, FACTORS, GEN_INST, PROP, _fmt_list, generate_instances_by_type, instance_tag)
+from instance_generator import (COEF, FACTORS, GEN_INST, K_HEAVY, PROP, _fmt_list, generate_instances_by_type, instance_tag)
 from instance_store import instance_fingerprint, save_instances
 from resume import RERUN_MODES, append_row, prepare_resume
 
@@ -141,7 +141,7 @@ def exact_gurobi(cost_matrix, W, time_limit=None, threads=1, mem_limit_gb=None, 
         beta = m.addMVar(n, lb=-GRB.INFINITY, name="beta")
  
         for i in range(n):
-            m.addConstr(z[i] == C[i] @ x[i, :])
+            m.addConstr(z[i] == C[i, :] @ x[i, :])
             m.addConstr(x[i, :].sum() == 1)
             m.addConstr(x[:, i].sum() == 1)
         for i in range(n):
@@ -246,19 +246,19 @@ def solve_one(instance, method, eps, deadline, gurobi_threads, gurobi_mem_gb=Non
 def run(method, n, eps, w_type, nb_instances, seed=0, time_limit=None, n_workers=None,
         results_dir="../results/assignment", instances_dir="../results/instances",
         gurobi_threads=1, gurobi_mem_gb=None, gurobi_legacy=False, save_solutions=True,
-        rerun="unfinished", gen_inst="uniform", factors=FACTORS, prop=PROP, coef=COEF, warm_start=False):
+        rerun="unfinished", gen_inst="uniform", factors=FACTORS, prop=PROP, coef=COEF, k=K_HEAVY, warm_start=False):
     
     if method not in METHODS:
         raise ValueError(f"method doit être parmi {METHODS}, reçu : {method}")
     if method in NO_EPS_METHODS:
         eps = np.nan  # sans objet pour l'exact et le min-somme
 
-    tag = instance_tag(gen_inst, factors, prop, coef)
+    tag = instance_tag(gen_inst, factors, prop, coef, k)
     path = results_path(results_dir, method, n, eps, w_type, tag, warm_start)
     done = prepare_resume(path, rerun)
 
     instances = generate_instances_by_type(gen_inst, n, nb_instances, w_type, seed,
-                                           factors, prop, coef)
+                                       factors, prop, coef, k)
     inst_dir = os.path.join(instances_dir, tag)
     os.makedirs(inst_dir, exist_ok=True)
     save_instances(instances, n, w_type, seed, inst_dir)
@@ -290,6 +290,7 @@ def run(method, n, eps, w_type, nb_instances, seed=0, time_limit=None, n_workers
                 "factors": _fmt_list(factors) if gen_inst == "heterogene" else "",
                 "prop": _fmt_list(prop) if gen_inst == "heterogene" else "",
                 "coef": coef if gen_inst == "double_uniform" else "",
+                "k_heavy": k if gen_inst == "2_aff" else "",
                 "time_s": res["time_s"], "time_limit_total_s": time_limit, "n_workers": n_workers,
             }
             if save_solutions:
@@ -335,6 +336,9 @@ if __name__ == "__main__":
     parser.add_argument("--results-dir", default="../results/assignment")
     parser.add_argument("--instances-dir", default="../results/instances")
     parser.add_argument("--warm-start", action="store_true", help="add warm start in gurobi solver")
+    parser.add_argument("--k", type=int, default=K_HEAVY,
+                    help="2_aff : nombre d'agents lourds dans l'affectation la moins chère")
+
     args = parser.parse_args()
 
     if args.gen_inst == "heterogene":
@@ -349,4 +353,4 @@ if __name__ == "__main__":
             n_workers=args.workers, results_dir=args.results_dir,
             instances_dir=args.instances_dir, gurobi_threads=args.gurobi_threads,
             gurobi_mem_gb=args.gurobi_mem_gb, gurobi_legacy=args.gurobi_legacy_params,
-            rerun=args.rerun, gen_inst=args.gen_inst, factors=args.factors, prop=args.prop, coef=args.coef, warm_start=args.warm_start)
+            rerun=args.rerun, gen_inst=args.gen_inst, factors=args.factors, prop=args.prop, coef=args.coef, k=args.k, warm_start=args.warm_start)

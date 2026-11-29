@@ -19,7 +19,8 @@ import numpy as np
 FACTORS = [1, 2, 4]
 PROP = [0.8, 0.15, 0.05]
 COEF = 1
-GEN_INST = ("uniform", "double_uniform", "heterogene", "same")
+K_HEAVY = 1       # 2_aff : nombre d'agents qui portent tout le coût dans l'affectation A1
+GEN_INST = ("uniform", "double_uniform", "heterogene", "same", "2_aff")
 
 
 # ----------------------------------------------------------------------
@@ -73,11 +74,46 @@ def generate_cost_matrices_same(n, nb_instances, seed=0):
 
     for _ in range(nb_instances):
         vect_costs = rng.integers(1, 1001, n, dtype=int).astype(float)
-        A = np.tile(vect_costs, (n, n))
+        A = np.tile(vect_costs, (n, 1))
         instances.append(A)
 
     return instances
 
+
+def generate_cost_matrices_2_aff(n, nb_instances, k=1, S_range=(2000, 8000), seed=0):
+    """
+    Deux affectations plantées, coûts entiers dans [1, 10000] :
+        A1  k agents paient S // k, les autres 1          -> la moins chère au total
+        A2  chaque agent paie (S + n - k) // n + d, d in [1, 4]
+                                                          -> plus chère au total, équilibrée
+    Le min-somme choisit A1, l'OWA (poids décroissants) préfère A2.
+    A2 = A1 composée avec un cycle de longueur n : les cases de A1 et A2 ne forment aucune
+    autre affectation (le min-somme ne peut pas éviter les agents lourds en mélangeant A1 et A2).
+    Les autres cases sont tirées dans [S + 1, 10000], plus chères que tout coût planté.
+    """
+    if not 1 <= k < n:
+        raise ValueError("k must be between 1 and n-1")
+    if S_range[1] >= 10000:
+        raise ValueError("S must be less than 10000")
+    rng = np.random.default_rng(seed)
+    rows = np.arange(n)
+    instances = []
+
+    for _ in range(nb_instances):
+        S = int(rng.integers(max(S_range[0], n), S_range[1] + 1))
+        C = rng.integers(S + 1, 10001, (n, n)).astype(float)
+        A1 = rng.permutation(n)
+        order = rng.permutation(n)
+        cycle = np.empty(n, dtype=int)
+        cycle[order] = np.roll(order, -1)
+        A2 = A1[cycle]
+        bigM = rng.choice(n, k, replace=False)
+        C[rows, A1] = 1
+        C[bigM, A1[bigM]] = S // k
+        d = int(rng.integers(1, 5))
+        C[rows, A2] = (S + n - k) // n + d
+        instances.append(C)
+    return instances
 
 
 
@@ -180,12 +216,25 @@ def generate_instances_same(n, nb_instances, w_type, cost_seed=0):
 
 
 
+def generate_instances_2_aff(n, nb_instances, w_type, k=K_HEAVY, cost_seed=0):
+    cost_matrices = generate_cost_matrices_2_aff(n, nb_instances, k=k, seed=cost_seed)
+    instances = []
+    for i in range(nb_instances):
+        W = get_weights(w_type, n, i)
+        instances.append({
+            "instance": i,
+            "cost_matrix": cost_matrices[i],
+            "W": W,
+        })
+    return instances
+
+
 def _fmt_list(values):
     """[1, 2, 4] -> '1-2-4' ; [0.8, 0.15, 0.05] -> '0.8-0.15-0.05'."""
     return "-".join(f"{v:g}" for v in values)
 
 
-def instance_tag(gen_inst, factors=FACTORS, prop=PROP, coef=COEF):
+def instance_tag(gen_inst, factors=FACTORS, prop=PROP, coef=COEF, k=K_HEAVY):
     """Sub-folder name identifying the instance family AND its parameters."""
     if gen_inst == "uniform":
         return "uniform"
@@ -193,11 +242,15 @@ def instance_tag(gen_inst, factors=FACTORS, prop=PROP, coef=COEF):
         return f"double_uniform_coef{coef:g}"
     if gen_inst == "heterogene":
         return f"heterogene_f{_fmt_list(factors)}_p{_fmt_list(prop)}"
+    if gen_inst == "same":
+        return "same"
+    if gen_inst == "2_aff":
+        return f"2_aff_k{int(k)}"
     raise ValueError(f"unknown gen_inst: {gen_inst}")
 
 
 def generate_instances_by_type(gen_inst, n, nb_instances, w_type, seed=0,
-                               factors=FACTORS, prop=PROP, coef=COEF):
+                               factors=FACTORS, prop=PROP, coef=COEF, k=K_HEAVY):
     """Same instances whatever the script that calls it."""
     if gen_inst == "uniform":
         return generate_instances(n, nb_instances, w_type, cost_seed=seed)
@@ -208,5 +261,7 @@ def generate_instances_by_type(gen_inst, n, nb_instances, w_type, seed=0,
         return generate_instances_heterogene(n, nb_instances, w_type, factors, prop, cost_seed=seed)
     if gen_inst == "same":
         return generate_instances_same(n, nb_instances, w_type, cost_seed=seed)
+    if gen_inst == "2_aff":
+        return generate_instances_2_aff(n, nb_instances, w_type, k=int(k), cost_seed=seed)
 
     raise ValueError(f"unknown gen_inst: {gen_inst}")
