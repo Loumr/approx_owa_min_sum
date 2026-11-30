@@ -1,0 +1,15 @@
+10 0.1 0.1 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1
+20 0.1 0.1 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1
+30 0.1 0.1 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1
+50 0.1 0.1 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1
+75 0.1 0.1 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1
+100 0.1 0.1 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1
+10 0.3 0.3 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1
+20 0.3 0.3 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1
+30 0.3 0.3 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1
+50 0.3 0.3 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1
+75 0.3 0.3 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1
+100 0.3 0.3 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1
+200 0.3 0.3 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1
+500 0.3 0.3 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1
+1000 0.3 0.3 0 --gen-inst norta --rho 0.6 --rho-col 0.6 --norta-alpha 1

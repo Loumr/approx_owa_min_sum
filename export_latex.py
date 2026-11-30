@@ -105,6 +105,13 @@ def instances_label(tag):
     if p["gen_inst"] == "heterogene":
         return (rf"heterogeneous costs (factors ${p['factors'].replace('-', ', ')}$, "
                 rf"proportions ${p['prop'].replace('-', ', ')}$)")
+    if p["gen_inst"] == "norta":
+        if pd.isna(p["norta_rho"]):
+            return "correlated costs (NORTA)"
+        marg = ("uniform marginals" if p["norta_alpha"] == 1
+                else rf"Beta$({p['norta_alpha']:g}, {p['norta_alpha']:g})$ marginals")
+        return (rf"correlated costs (NORTA, $\rho_{{\mathrm{{rows}}}} = {p['norta_rho']:g}$, "
+                rf"$\rho_{{\mathrm{{cols}}}} = {p['norta_rho_col']:g}$, {marg})")
     if p["gen_inst"] == "2_aff":
         if pd.isna(p["k_heavy"]):
             return "two planted assignments"
@@ -461,6 +468,10 @@ def _parse_tag(tag):
                 "prop": [float(x) for x in p.split("-")]}
     if tag.startswith("2_aff_k"):
         return {"gen_inst": "2_aff", "k": int(tag[len("2_aff_k"):])}
+    p = parse_instance_tag(tag)
+    if p["gen_inst"] == "norta" and pd.notna(p["norta_rho"]):
+        return {"gen_inst": "norta", "rho": p["norta_rho"], "rho_col": p["norta_rho_col"],
+                "norta_alpha": p["norta_alpha"]}
     if tag in SIMPLE_GEN_INSTS:
         return {"gen_inst": tag}
     raise ValueError(f"unknown instance family: {tag}")
@@ -591,7 +602,7 @@ if __name__ == "__main__":
     parser.add_argument("--instance-tags", nargs="+", default=None,
                         help="instance families to keep (sub-folder names, e.g. uniform heterogene_f1-2-4_p0.8-0.15-0.05)")
     parser.add_argument("--gen-inst", nargs="+", default=None,
-                        choices=["uniform", "same", "double_uniform", "heterogene", "2_aff"],
+                        choices=["uniform", "norta", "heterogene", "2_aff", "same", "double_uniform"],
                         help="cost generation methods to keep, whatever their parameters")
     parser.add_argument("--n", type=int, nargs="+", default=None)
     parser.add_argument("--nb-instances", type=int, default=30,

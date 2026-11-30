@@ -30,7 +30,7 @@ import re
 import numpy as np
 import pandas as pd
 from openpyxl import load_workbook
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 # Le motif approx_* couvre aussi les fichiers *_loop.csv (version itérative)
@@ -47,9 +47,10 @@ EXACT_METHODS = (EXACT_METHOD, WARM_START_METHOD)  # servent tous deux de réfé
 DEFAULT_TAG = "uniform"   # fichiers écrits avant les sous-dossiers par famille
 # Méthodes de génération des coûts, dans l'ordre des sorties. Celles sans paramètre (uniform,
 # same) ont pour nom de famille leur propre nom ; les autres ajoutent leurs paramètres.
-GEN_INST_ORDER = ("uniform", "same", "double_uniform", "heterogene", "2_aff")
+GEN_INST_ORDER = ("uniform", "norta", "heterogene", "2_aff", "same", "double_uniform")
 SIMPLE_GEN_INSTS = ("uniform", "same")
-GEN_COLS = ["gen_inst", "factors", "prop", "coef", "k_heavy"]
+GEN_COLS = ["gen_inst", "factors", "prop", "coef", "k_heavy", "norta_rho", "norta_rho_col", "norta_alpha"]
+_NORTA_RE = re.compile(r"^norta_r([0-9.eE+-]+)_rc([0-9.eE+-]+)_a([0-9.eE+-]+)$")
 
 
 def parse_instance_tag(tag):
@@ -61,10 +62,13 @@ def parse_instance_tag(tag):
         "heterogene_f1-2-4_p0.8-0.15-0.05"  -> gen_inst="heterogene", factors="1-2-4",
                                                prop="0.8-0.15-0.05"
         "2_aff_k1"                          -> gen_inst="2_aff", k_heavy=1
+        "norta_r0.6_rc0.6_a1"               -> gen_inst="norta", norta_rho=0.6,
+                                               norta_rho_col=0.6, norta_alpha=1
     Une famille inconnue garde son nom comme gen_inst.
     """
     tag = str(tag)
-    out = {"gen_inst": tag, "factors": "", "prop": "", "coef": np.nan, "k_heavy": np.nan}
+    out = {"gen_inst": tag, "factors": "", "prop": "", "coef": np.nan, "k_heavy": np.nan,
+           "norta_rho": np.nan, "norta_rho_col": np.nan, "norta_alpha": np.nan}
     if tag in SIMPLE_GEN_INSTS:
         out["gen_inst"] = tag
     elif tag.startswith("double_uniform_coef"):
@@ -76,6 +80,9 @@ def parse_instance_tag(tag):
     elif tag.startswith("heterogene_f"):
         f, _, p = tag[len("heterogene_f"):].partition("_p")
         out.update(gen_inst="heterogene", factors=f, prop=p)
+    elif _NORTA_RE.match(tag):
+        r, rc, a = (float(v) for v in _NORTA_RE.match(tag).groups())
+        out.update(gen_inst="norta", norta_rho=r, norta_rho_col=rc, norta_alpha=a)
     elif tag.startswith("2_aff_k"):
         out["gen_inst"] = "2_aff"
         try:
@@ -85,10 +92,22 @@ def parse_instance_tag(tag):
     return out
 
 
+def is_warm_start(method):
+    """True pour une méthode lancée avec warm start (exact_warm_start, ou X_warm_start)."""
+    return str(method).endswith("_warm_start")
+
+
+def base_method(method):
+    """Méthode sans le warm start : exact_warm_start -> exact, X_warm_start -> X."""
+    m = str(method)
+    return m[:-len("_warm_start")] if is_warm_start(m) else m
+
+
 def is_family(tag):
     """True si tag est un nom de famille d'instances reconnu (uniform, double_uniform_coef..., heterogene_f...)."""
     tag = str(tag)
-    return tag in SIMPLE_GEN_INSTS or tag.startswith(("double_uniform_coef", "heterogene_f", "2_aff_k"))
+    return (tag in SIMPLE_GEN_INSTS or bool(_NORTA_RE.match(tag))
+            or tag.startswith(("double_uniform_coef", "heterogene_f", "2_aff_k")))
 
 
 def family_order(tag):
@@ -135,6 +154,9 @@ RAW_LABELS = {
     "prop": "Proportions (hétérogène)",
     "coef": "Coef (double uniforme)",
     "k_heavy": "k agents lourds (2 affectations)",
+    "norta_rho": "rho lignes (norta)",
+    "norta_rho_col": "rho colonnes (norta)",
+    "norta_alpha": "alpha Beta (norta)",
     "w_type": "Poids",
     "n": "n",
     "delta": "delta",
@@ -550,17 +572,23 @@ def summarize(df, nb_instances=None):
         rows.append(row)
 
     summary = pd.DataFrame(rows).dropna(axis=1, how="all")
-    # Ordre : génération des coûts, poids, n, puis méthode (exact, min-somme, Chen, Min-Lorenz)
-    method_rank = {"exact": 0, WARM_START_METHOD: 0.5, "min_sum": 1, "min_lorenz": 3, "min_lorenz_v2": 4}
+    # Ordre : génération des coûts, poids, méthode de base (exact, min-somme, Chen, Min-Lorenz)
+    # et ses paramètres, n, puis la version avec warm start juste avant celle sans :
+    # pour chaque n, les deux versions d'une méthode sont sur deux lignes consécutives.
+    method_rank = {"exact": 0, "min_sum": 1, "min_lorenz": 3, "min_lorenz_v2": 4}
+    base = summary["method"].map(base_method)
     order = pd.DataFrame({
         "f": summary["instance_tag"].map(family_order),
         "w": summary["w_type"].astype(str),
         "n": summary["n"],
-        "m": summary["method"].map(lambda m: method_rank.get(
-            m, 2 if str(m).startswith(CHEN_PREFIX) else 9)),
-        "name": summary["method"].astype(str),
+        "m": base.map(lambda m: method_rank.get(m, 2 if str(m).startswith(CHEN_PREFIX) else 9)),
+        "name": base.astype(str),
+        "d": summary["delta"].astype(float).fillna(-1) if "delta" in summary else -1,
+        "e": summary["eps"].astype(float).fillna(-1) if "eps" in summary else -1,
+        "cold": ~summary["method"].map(is_warm_start),
     })
-    summary = summary.loc[order.sort_values(["f", "w", "n", "m", "name"]).index].reset_index(drop=True)
+    summary = summary.loc[order.sort_values(["f", "w", "m", "name", "d", "e", "n", "cold"]).index
+                          ].reset_index(drop=True)
     return summary.rename(columns={k: RAW_LABELS[k] for k in CONFIG_KEYS})
 
 
@@ -615,8 +643,53 @@ def _format_sheet(ws, highlight_col=None, highlight_value="timeout"):
     ws.auto_filter.ref = ws.dimensions
 
 
-def _write_excel(sheets, path, highlight_col=None):
-    """sheets : dict {nom_onglet: DataFrame}."""
+WARM_FILL = PatternFill("solid", fgColor="BDD7EE")     # lignes avec warm start (bleu clair)
+SEP_N = Side(style="thin", color="808080")              # entre deux valeurs de n
+SEP_METHOD = Side(style="medium", color="000000")       # entre deux méthodes
+SEP_BLOCK = Side(style="thick", color="000000")         # entre deux (génération, poids)
+
+
+def _style_summary(ws):
+    """
+    Résumé : lignes avec warm start sur fond bleu clair (juste au-dessus de la même méthode
+    sans warm start), trait fin entre deux valeurs de n, trait moyen entre deux méthodes,
+    trait épais quand la génération des coûts ou les poids changent.
+    """
+    headers = [c.value for c in ws[1]]
+    col = {k: headers.index(RAW_LABELS[k]) for k in ("method", "instance_tag", "w_type", "delta", "eps")
+           if RAW_LABELS[k] in headers}
+    if "method" not in col:
+        return
+
+    def key(row, keys):
+        return tuple(row[col[k]].value for k in keys if k in col)
+
+    def base_key(row):
+        return (base_method(row[col["method"]].value), *key(row, ("delta", "eps")))
+
+    n_col = headers.index(RAW_LABELS["n"]) if RAW_LABELS["n"] in headers else None
+    rows = list(ws.iter_rows(min_row=2))
+    for i, row in enumerate(rows):
+        if is_warm_start(row[col["method"]].value):
+            for cell in row:
+                cell.fill = WARM_FILL
+        if i + 1 == len(rows):
+            break
+        nxt = rows[i + 1]
+        if key(row, ("instance_tag", "w_type")) != key(nxt, ("instance_tag", "w_type")):
+            side = SEP_BLOCK
+        elif base_key(row) != base_key(nxt):
+            side = SEP_METHOD
+        elif n_col is not None and row[n_col].value != nxt[n_col].value:
+            side = SEP_N
+        else:
+            continue
+        for cell in row:
+            cell.border = Border(bottom=side)
+
+
+def _write_excel(sheets, path, highlight_col=None, style=None):
+    """sheets : dict {nom_onglet: DataFrame} ; style : fonction appliquée à chaque onglet."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         for name, frame in sheets.items():
@@ -624,6 +697,8 @@ def _write_excel(sheets, path, highlight_col=None):
     wb = load_workbook(path)
     for ws in wb.worksheets:
         _format_sheet(ws, highlight_col=highlight_col)
+        if style:
+            style(ws)
     wb.save(path)
     return path
 
@@ -653,6 +728,8 @@ def _sheet_name(tag, w_type, existing):
         short += f" f{p['factors']} p{p['prop']}"
     elif p["gen_inst"] == "2_aff" and pd.notna(p["k_heavy"]):
         short = f"2aff k{int(p['k_heavy'])}"
+    elif p["gen_inst"] == "norta" and pd.notna(p["norta_rho"]):
+        short = f"norta {p['norta_rho']:g}-{p['norta_rho_col']:g} a{p['norta_alpha']:g}"
     w = str(w_type).replace("_weights", "")
     name = f"{w} - {short}"        # le type de poids d'abord : c'est la partie courte
     for ch in '[]:*?/\\':
@@ -682,7 +759,7 @@ def export_summary(df, out_path="../results/excel/summary_all.xlsx", per_config_
         for tag, w_type in combos:
             g = summary[(summary[fam] == tag) & (summary[wl] == w_type)]
             sheets[_sheet_name(tag, w_type, sheets)] = g
-    paths = [_write_excel(sheets, out_path)]
+    paths = [_write_excel(sheets, out_path, style=_style_summary)]
 
     if per_config_dir:
         labels = [RAW_LABELS[k] for k in CONFIG_KEYS]

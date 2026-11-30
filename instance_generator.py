@@ -13,6 +13,7 @@ Regenere les instances exactement comme dans le pipeline original :
 """
 
 import numpy as np
+from scipy.stats import norm, beta
 
 
 # Default parameters of the cost generators
@@ -20,6 +21,9 @@ FACTORS = [1, 2, 4]
 PROP = [0.8, 0.15, 0.05]
 COEF = 1
 K_HEAVY = 1       # 2_aff : nombre d'agents qui portent tout le coût dans l'affectation A1
+NORTA_RHO = 0.6       # norta : corrélation entre deux lignes (agents)
+NORTA_RHO_COL = 0.6   # norta : corrélation entre deux colonnes (tâches)
+NORTA_ALPHA = 1       # norta : marges Beta(alpha, alpha) ; alpha = 1 -> marges uniformes
 GEN_INST = ("uniform", "double_uniform", "heterogene", "same", "2_aff")
 
 
@@ -114,6 +118,44 @@ def generate_cost_matrices_2_aff(n, nb_instances, k=1, S_range=(2000, 8000), see
         C[rows, A2] = (S + n - k) // n + d
         instances.append(C)
     return instances
+
+
+
+def generate_cost_matrices_norta(n, nb_instances, rho=NORTA_RHO, rho_col=NORTA_RHO_COL,
+                                 c_range=(1, 10001), alpha=NORTA_ALPHA, seed=0):
+    """
+    Coûts corrélés par la méthode NORTA (NORmal To Anything), entiers dans [c_range[0], c_range[1] - 1].
+ 
+    :param rho: corrélation entre deux lignes, dans [0, 1) : deux agents ont des coûts proches
+                pour une même tâche (rho proche de 1 -> famille 'same')
+    :param rho_col: corrélation entre deux colonnes, dans [0, 1) : deux tâches ont des coûts
+                    proches pour un même agent ; 0 = corrélation entre lignes seulement
+    :param c_range: les coûts sont tirés dans [c_range[0], c_range[1])
+    :param alpha: marges Beta(alpha, alpha) : alpha < 1 -> coûts concentrés près des bornes,
+                  alpha = 1 -> marges uniformes, alpha > 1 -> coûts concentrés au milieu
+    :param seed: graine ; les instances sont tirées dans l'ordre, comme les autres familles
+ 
+    Z = L_lignes @ X @ L_colonnes.T (X gaussien indépendant), puis U = Phi(Z), puis la
+    fonction de répartition inverse de la loi Beta(alpha, alpha), mise à l'échelle de c_range.
+    """
+    if not (0 <= rho < 1 and 0 <= rho_col < 1):
+        raise ValueError("rho and rho_col must be in [0, 1)")
+    rng = np.random.default_rng(seed)
+ 
+    def cholesky_equicorr(r):
+        corr_matrix = np.full((n, n), r)
+        np.fill_diagonal(corr_matrix, 1.0)
+        return np.linalg.cholesky(corr_matrix)
+ 
+    L_row, L_col = cholesky_equicorr(rho), cholesky_equicorr(rho_col)
+    instances = []
+    for _ in range(nb_instances):
+        Z = L_row @ rng.normal(0, 1, size=(n, n)) @ L_col.T
+        U_beta = beta.ppf(norm.cdf(Z), a=alpha, b=alpha)
+        C = np.floor(c_range[0] + U_beta * (c_range[1] - c_range[0]))
+        instances.append(np.clip(C, c_range[0], c_range[1] - 1))
+    return instances
+
 
 
 
@@ -229,12 +271,28 @@ def generate_instances_2_aff(n, nb_instances, w_type, k=K_HEAVY, cost_seed=0):
     return instances
 
 
+def generate_instances_norta(n, nb_instances, w_type, rho=NORTA_RHO, rho_col=NORTA_RHO_COL,
+                             alpha=NORTA_ALPHA, cost_seed=0):
+    cost_matrices = generate_cost_matrices_norta(n, nb_instances, rho=rho, rho_col=rho_col,
+                                                 alpha=alpha, seed=cost_seed)
+    instances = []
+    for i in range(nb_instances):
+        W = get_weights(w_type, n, i)
+        instances.append({
+            "instance": i,
+            "cost_matrix": cost_matrices[i],
+            "W": W,
+        })
+    return instances
+
+
 def _fmt_list(values):
     """[1, 2, 4] -> '1-2-4' ; [0.8, 0.15, 0.05] -> '0.8-0.15-0.05'."""
     return "-".join(f"{v:g}" for v in values)
 
 
-def instance_tag(gen_inst, factors=FACTORS, prop=PROP, coef=COEF, k=K_HEAVY):
+def instance_tag(gen_inst, factors=FACTORS, prop=PROP, coef=COEF, k=K_HEAVY,
+                 rho=NORTA_RHO, rho_col=NORTA_RHO_COL, norta_alpha=NORTA_ALPHA):
     """Sub-folder name identifying the instance family AND its parameters."""
     if gen_inst == "uniform":
         return "uniform"
@@ -246,11 +304,15 @@ def instance_tag(gen_inst, factors=FACTORS, prop=PROP, coef=COEF, k=K_HEAVY):
         return "same"
     if gen_inst == "2_aff":
         return f"2_aff_k{int(k)}"
+    if gen_inst == "norta":
+        return f"norta_r{rho:g}_rc{rho_col:g}_a{norta_alpha:g}"
     raise ValueError(f"unknown gen_inst: {gen_inst}")
 
 
+
 def generate_instances_by_type(gen_inst, n, nb_instances, w_type, seed=0,
-                               factors=FACTORS, prop=PROP, coef=COEF, k=K_HEAVY):
+                               factors=FACTORS, prop=PROP, coef=COEF, k=K_HEAVY,
+                               rho=NORTA_RHO, rho_col=NORTA_RHO_COL, norta_alpha=NORTA_ALPHA):
     """Same instances whatever the script that calls it."""
     if gen_inst == "uniform":
         return generate_instances(n, nb_instances, w_type, cost_seed=seed)
@@ -263,5 +325,8 @@ def generate_instances_by_type(gen_inst, n, nb_instances, w_type, seed=0,
         return generate_instances_same(n, nb_instances, w_type, cost_seed=seed)
     if gen_inst == "2_aff":
         return generate_instances_2_aff(n, nb_instances, w_type, k=int(k), cost_seed=seed)
-
+    if gen_inst == "norta":
+        return generate_instances_norta(n, nb_instances, w_type, rho=rho, rho_col=rho_col,
+                                        alpha=norta_alpha, cost_seed=seed)
+ 
     raise ValueError(f"unknown gen_inst: {gen_inst}")
