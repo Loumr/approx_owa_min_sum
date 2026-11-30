@@ -30,18 +30,23 @@
 #
 # =====================================================================
 
+# En mode array, OAR peut transmettre toute la ligne du fichier de paramètres en UN seul
+# argument ("200 --variants v2") : on redécoupe les arguments en mots.
+set -- $*
 N=$1
 shift
-if [ -z "$N" ]; then
-    echo "Usage : $0 n [options de bench_lp.py]" >&2
-    exit 1
-fi
+case "$N" in
+    ''|*[!0-9]*)
+        echo "Usage : $0 n [options de bench_lp.py]   (n entier, reçu : '$N')" >&2
+        exit 1 ;;
+esac
 
 PROJECT_DIR=$HOME/projet_owa_min_sum
 SCRIPT_DIR=$PROJECT_DIR/approx_owa_min_sum      # bench_lp.py et instance_generator.py
 OUT_DIR=$PROJECT_DIR/results/bench_lp
 mkdir -p "$OUT_DIR"
 OUT_FILE=$OUT_DIR/bench_lp_n${N}_${OAR_JOB_ID:-local}.txt
+OUT_CSV=$OUT_DIR/bench_lp_n${N}_${OAR_JOB_ID:-local}.csv
 
 echo "[bench_lp] n=${N} options: $* (job ${OAR_JOB_ID:-local})"
 if [ -n "$OAR_NODEFILE" ]; then
@@ -65,15 +70,19 @@ export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 
 # =====================================================================
-# Appel au script Python (sortie aussi copiée dans OUT_FILE)
+# Appel au script Python (sortie ET erreurs copiées dans OUT_FILE)
 # =====================================================================
 
-cd "$SCRIPT_DIR" || exit 1
-python3 -u bench_lp.py "$N" "$@" | tee "$OUT_FILE"
+cd "$SCRIPT_DIR" || { echo "Dossier introuvable : $SCRIPT_DIR" | tee "$OUT_FILE" >&2; exit 1; }
+for f in bench_lp.py instance_generator.py; do
+    [ -f "$f" ] || { echo "Fichier manquant dans $SCRIPT_DIR : $f" | tee "$OUT_FILE" >&2; exit 1; }
+done
+echo "# bench_lp n=${N} $* ($(date), job ${OAR_JOB_ID:-local}, $(hostname))" > "$OUT_FILE"
+python3 -u bench_lp.py "$N" "$@" --out-csv "$OUT_CSV" 2>&1 | tee -a "$OUT_FILE"
 STATUS=${PIPESTATUS[0]}
 
 if [ $STATUS -eq 0 ]; then
-    echo "✅ Terminé : résultats dans $OUT_FILE"
+    echo "✅ Terminé : résultats dans $OUT_CSV (et le journal dans $OUT_FILE)"
 else
     echo "❌ Échec du script Python (code $STATUS)" >&2
 fi

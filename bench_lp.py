@@ -8,8 +8,15 @@ ou par PL Gurobi (avec / sans warm start).
 Usage :
     python bench_lp.py 200                      # n = 200, v1 et v2, familles uniform et 2_aff
     python bench_lp.py 200 --variants v2 --families uniform heterogene --nb-instances 5
+    python bench_lp.py 200 --out-csv ../results/bench_lp/bench_lp_n200.csv
+
+Avec --out-csv, chaque instance ajoute une ligne par méthode de résolution (scipy, warm,
+sans warm) au fichier CSV, dès qu'elle est terminée. bench_lp_to_excel.py rassemble ensuite
+ces fichiers dans un classeur Excel.
 """
 import argparse
+import csv
+import os
 import time
 
 import gurobipy as gp
@@ -54,7 +61,7 @@ def ml_gurobi(C, W, variant, warm=True, method=0):
     env = gp.Env(params={"OutputFlag": 0})
     m = gp.Model(env=env)
     m.Params.Threads = 1
-    m.Params.Method = method                      # 0 : simplexe primal, 1 : simplexe dual
+    #m.Params.Method = method                      # 0 : simplexe primal, 1 : simplexe dual
     x = m.addMVar((n, n), lb=0.0, ub=1.0)
     m.addConstr(x.sum(axis=1) == 1)
     m.addConstr(x.sum(axis=0) == 1)
@@ -85,10 +92,25 @@ if __name__ == "__main__":
     p.add_argument("--families", nargs="+", default=["uniform", "2_aff"])
     p.add_argument("--w-type", default="linear_weights")
     p.add_argument("--nb-instances", type=int, default=3)
+    p.add_argument("--out-csv", default=None,
+                   help="fichier CSV où ajouter les résultats (une ligne par instance et par solveur)")
     args = p.parse_args()
 
-    solvers = [(True, 0, "Gurobi primal, warm"), (True, 1, "Gurobi dual, warm"),
-               (False, 0, "Gurobi primal, sans warm")]
+    def write_rows(rows):
+        if not args.out_csv:
+            return
+        folder = os.path.dirname(args.out_csv)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        new = not os.path.exists(args.out_csv)
+        with open(args.out_csv, "a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            if new:
+                w.writeheader()
+            w.writerows(rows)
+
+    solvers = [(True, 0, "warm"),
+               (False, 0, "sans warm")]
     for variant in args.variants:
         for fam in args.families:
             for d in generate_instances_by_type(fam, args.n, args.nb_instances, args.w_type, 0):
@@ -98,6 +120,11 @@ if __name__ == "__main__":
                 t_lsa = time.perf_counter() - t0
                 line = (f"{variant} {fam:8s} n={args.n} inst {d['instance']}: {k0:5d} seuils | "
                         f"scipy {t_lsa:7.3f} s")
+                base = {"variant": variant, "family": fam, "w_type": args.w_type, "n": args.n,
+                        "instance": d["instance"]}
+                rows = [{**base, "solver": "scipy", "time_s": t_lsa, "thresholds": k0,
+                         "pivots_per_threshold": "", "owa": v0, "same_owa_as_scipy": True,
+                         "non_integer_solves": 0}]
                 for warm, method, name in solvers:
                     t0 = time.perf_counter()
                     v, k, piv, ni = ml_gurobi(C, W, variant, warm, method)
@@ -105,4 +132,9 @@ if __name__ == "__main__":
                     line += (f" | {name}: {tg:7.3f} s ({piv / k:5.1f} pivots/seuil"
                              f"{', OWA différente' if not np.isclose(v, v0) else ''}"
                              f"{f', {ni} non entières' if ni else ''})")
+                    rows.append({**base, "solver": f"gurobi {name}", "time_s": tg, "thresholds": k,
+                                 "pivots_per_threshold": piv / k, "owa": v,
+                                 "same_owa_as_scipy": bool(np.isclose(v, v0)),
+                                 "non_integer_solves": ni})
                 print(line, flush=True)
+                write_rows(rows)
