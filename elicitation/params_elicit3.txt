@@ -1,0 +1,9 @@
+# n method filtre delete prune
+800 min_sum lorenz 1 0
+900 min_sum lorenz 1 0
+1000 min_sum lorenz 1 0
+1200 min_sum lorenz 1 0
+1500 min_sum lorenz 1 0
+2000 min_sum lorenz 1 0
+2500 min_sum lorenz 1 0
+3000 min_sum lorenz 1 0
