@@ -24,7 +24,7 @@ K_HEAVY = 1       # 2_aff : nombre d'agents qui portent tout le coût dans l'aff
 NORTA_RHO = 0.6       # norta : corrélation entre deux lignes (agents)
 NORTA_RHO_COL = 0.6   # norta : corrélation entre deux colonnes (tâches)
 NORTA_ALPHA = 1       # norta : marges Beta(alpha, alpha) ; alpha = 1 -> marges uniformes
-GEN_INST = ("uniform", "double_uniform", "heterogene", "same", "2_aff")
+GEN_INST = ("uniform", "double_uniform", "heterogene", "same", "2_aff", "norta")
 
 
 # ----------------------------------------------------------------------
