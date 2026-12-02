@@ -244,6 +244,32 @@ def get_sols_min_sum(cost_matrix):
     return X
 
 
+def get_sols_min_sum_v2(cost_matrix):
+    """
+    Same as get_sols_min_sum, with the costs of Min-Lorenz v2: max(c - t, 0) instead of
+    max(c, t), and early stop as soon as an assignment of cost 0 is found (all its costs
+    are <= t: it stays optimal for every larger threshold, later ones would only be ties).
+    :param cost_matrix: Cost matrix (2D numpy array)
+    :return: List of unique solutions (Assignment objects), in the order they were found.
+    """
+    costs = cost_matrix.copy()
+    n = np.shape(costs)[0]
+    rows = np.arange(n)
+    _, assign = linear_sum_assignment(costs)
+
+    unique_assigns = {tuple(assign): None}       # dict: keeps the order in which solutions are found
+
+    for t in np.unique(costs)[1::]:
+        temp_costs_t = np.maximum(costs - t, 0)
+        _, assign_t = linear_sum_assignment(temp_costs_t)
+        unique_assigns[tuple(assign_t)] = None
+        if temp_costs_t[rows, assign_t].sum() <= 1e-9:
+            break
+
+    return [Assignment(i, np.array(sol), costs[rows, np.array(sol)])
+            for i, sol in enumerate(unique_assigns)]
+
+
 
 def get_sols_min_lorenz(cost_matrix, X=None):
     """

@@ -8,14 +8,56 @@ import pandas as pd
 import argparse
 import os
 
-from k_fowama import (
-    generate_cost_matrices,
-    get_weights,
-    _upsert_parquet,
-    solve_exact_cached,
-    has_cached_exact,
-    default_exact_cache_path,
-)
+
+from tools import get_sols_min_lorenz_v2
+from k_fowama import _upsert_parquet
+from instance_generator import (COEF, FACTORS, GEN_INST, K_HEAVY, NORTA_ALPHA, NORTA_RHO,
+                                NORTA_RHO_COL, PROP, generate_instances_by_type, instance_tag)
+from instance_store import instance_fingerprint
+from export_results import load_exact_results
+
+# Source des solutions candidates X : seuils de Min-Lorenz v1 (max(c, t)) ou v2 (max(c - t, 0))
+X_METHODS = {"v1": get_sols_min_sum, "v2": get_sols_min_sum_v2}
+VARIANTS = ['no_filter', 'k_sum_no_del', 'k_sum_del']
+
+
+def _upsert_parquet(row, parquet_path, key_cols):
+    """Ajoute une ligne au fichier Parquet ; une ligne de meme cle (key_cols) est remplacee."""
+    df_new = pd.DataFrame([row])
+    if os.path.exists(parquet_path):
+        df_old = pd.read_parquet(parquet_path)
+        df_new = (pd.concat([df_old, df_new], ignore_index=True)
+                    .drop_duplicates(subset=key_cols, keep="last")
+                    .sort_values(by=key_cols)
+                    .reset_index(drop=True))
+    tmp_path = f"{parquet_path}.tmp{os.getpid()}"
+    df_new.to_parquet(tmp_path, index=False)
+    os.replace(tmp_path, parquet_path)      # ecriture atomique : pas de fichier corrompu si le job est tue
+
+
+def load_exact_reference(exact_dirs):
+    """Optimums exacts des fichiers de resultats actuels (exact_n*.csv, exact_warm_start_n*.csv) :
+    deux dictionnaires, par empreinte d'instance et par (famille, poids, n, graine, instance)."""
+    if not exact_dirs:
+        return {}, {}
+    try:
+        ref = load_exact_results(exact_dirs)
+    except FileNotFoundError as e:
+        print(f"ATTENTION : pas de resultats exacts ({e}) -- ratios non calcules")
+        return {}, {}
+    by_hash = (ref.dropna(subset=["instance_hash"]).drop_duplicates("instance_hash")
+                  .set_index("instance_hash")["exact_value"].to_dict())
+    by_key = ref.set_index(["instance_tag", "w_type", "n", "seed", "instance"])["exact_value"].to_dict()
+    return by_hash, by_key
+
+
+def exact_value_for(C, W, tag, w_type, n, seed, instance, by_hash, by_key):
+    """Optimum exact de l'instance (par empreinte, sinon par numero), NaN s'il n'est pas connu."""
+    v = by_hash.get(instance_fingerprint(C, W))
+    if v is None:
+        v = by_key.get((tag, w_type, n, seed, instance))
+    return np.nan if v is None else float(v)
+
 
 
 class TimeBudget:
@@ -176,7 +218,8 @@ class TimeBudget:
         print(f"  Setup: {setup_time:.1f}s / {self.setup_limit:.1f}s {setup_ok}")
         
         # Per-variant
-        for variant in ['no_filter', 'k_sum_no_del', 'k_sum_del']:
+        for v in VARIANTS:
+            variant = f"min_sum_{v}"
             key = (variant, n)
             if key in self.variant_time:
                 total = self.get_variant_total_time(variant, n)
@@ -230,7 +273,7 @@ def compare(x, y, VECT_AGREG, fct):
 
 
 
-def compute_solution_sets_once(cost_matrix):
+def compute_solution_sets_once(cost_matrix, x_method="v1"):
     """
     Calcule UNE SEULE FOIS tous les ensembles de solutions.
     
@@ -247,7 +290,7 @@ def compute_solution_sets_once(cost_matrix):
     
     # Étape 1 : Calculer les solutions min-sum
     start = time.time()
-    X = get_sols_min_sum(cost_matrix)
+    X = X_METHODS[x_method](cost_matrix)
     time_minsum = time.time() - start
     X_raw = X
     
@@ -279,7 +322,7 @@ def compute_solution_sets_once(cost_matrix):
 
 
 def run_elicitation_variant(cost_matrix, VECT_AGREG, X_dict, variant_name, 
-                            threshold, fct=PMR_OWA_Solver, delete_sols=False, prune=True):
+                            threshold, fct=PMR_OWA_Solver, delete_sols=False, prune=True, rng_seed=None):
     """
     Runs the elicitation process for a specific variant of the min_sum method.
     
@@ -306,6 +349,9 @@ def run_elicitation_variant(cost_matrix, VECT_AGREG, X_dict, variant_name,
     
     nb_sols_raw = len(X_dict['X_raw'])
     p = np.shape(X[0].assignment)[0]
+
+    if rng_seed is not None:
+        random.seed(rng_seed)   # memes questions d'une execution a l'autre
     
     # Lancer l'élicitation
     start_time = time.time()
@@ -474,7 +520,7 @@ def best_solution(X, VECT_AGREG, fct):
 
 
 def run_one_elicitation(cost_matrix, VECT_AGREG, n, instance, seed, fct, threshold, budget, w_type, variant="no filter",
-                        methods=None, exact_cache_path=None, prune=True,
+                        methods=None, exact_cache_path=None, prune=True, rng_seed=seed * 100_000 + instance,
                         X_dict_precomputed=None):
     """
     Run elicitation for ONE instance and ONE variant (no filter, k_sum_no_del, k_sum_del) and optionally the exact method.
@@ -554,36 +600,6 @@ def run_one_elicitation(cost_matrix, VECT_AGREG, n, instance, seed, fct, thresho
             row[f"{variant_label}_nb_sols_final"] = np.nan
         row["nb_sols_raw"] = np.nan
  
-    # --- Exact ---
-    if "exact" not in methods:
-        row["exact_time"] = np.nan
-        row["exact_sol"] = np.nan
-        row["exact_value"] = np.nan
-    else:
-        cache_path = exact_cache_path or default_exact_cache_path(w_type, n)
-        if has_cached_exact(w_type, n, seed, instance, cache_path):
-            obj_value, sol_vector, elapsed_time, from_cache = solve_exact_cached(
-                cost_matrix, VECT_AGREG, w_type, n, seed, instance, cache_path
-            )
-            row["exact_time"] = 0.0 if from_cache else elapsed_time
-            row["exact_sol"] = sol_vector
-            row["exact_value"] = obj_value if obj_value is not None else np.nan
-        else:
-            row["exact_time"] = np.nan
-            row["exact_sol"] = np.nan
-            row["exact_value"] = np.nan
-
-    # --- Ratios for each variant ---
-    for variant in ['no_filter', 'k_sum_no_del', 'k_sum_del']:
-        variant_label = f"min_sum_{variant}"
-        if row.get("exact_value") is not None and row["exact_value"] != 0:
-            if row.get(f"{variant_label}_value") is not None:
-                row[f"{variant_label}_ratio"] = row[f"{variant_label}_value"] / row["exact_value"]
-            else:
-                row[f"{variant_label}_ratio"] = np.nan
-        else:
-            row[f"{variant_label}_ratio"] = np.nan
- 
     return row
 
 
@@ -604,6 +620,10 @@ def run_comparison_elicitation(
     setup_limit_seconds=1800.0,     
     variant_limit_seconds=1800.0, 
     resume=True,
+    gen_inst="uniform",
+    gen_params=None,
+    x_method="v1",
+    exact_dirs=None,
 ):
     """
     Runs the elicitation comparison (for the three variants) for a set of n values and instances, and saves the results to a parquet file.
@@ -612,18 +632,30 @@ def run_comparison_elicitation(
     methods_to_run = list(methods) if methods is not None else ["min_sum", "exact"]
     budget = TimeBudget(setup_limit_seconds=setup_limit_seconds, variant_limit_seconds=variant_limit_seconds, nb_instances=nb_instances)
 
+    gen_params = gen_params or {}
+    tag = instance_tag(gen_inst, **gen_params)
+    exact_by_hash, exact_by_key = load_exact_reference(exact_dirs if "exact" in methods_to_run else None)
+
     rows = []
     for n in n_values:
         if output_path is None:
-            output_path = f"../../results/elicitation/elicitation_{w_type}.parquet"
-        
-        cost_matrices = generate_cost_matrices(n, nb_instances, seed=seed)
+            output_path = f"../results/assignment/elicitation/{tag}/elicitation_{x_method}_{w_type}.parquet"
+        out_dir = os.path.dirname(output_path)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+
+        # Same instances as min_lorenz.py and ordered_opt.py (all weight families)
+        instances = generate_instances_by_type(gen_inst, n, nb_instances, w_type, seed, **gen_params)
+        cost_matrices = [d["cost_matrix"] for d in instances]
 
         # ============ RESTART : instances already saved ============
         done_instances = set()
         if resume and os.path.exists(output_path):
             df_old = pd.read_parquet(output_path)
             df_old = df_old[(df_old["w_type"] == w_type) & (df_old["n"] == n) & (df_old["seed"] == seed)]
+            for col, val in (("instance_tag", tag), ("x_method", x_method)):
+                if col in df_old.columns:
+                    df_old = df_old[df_old[col] == val]
             done_instances = set(int(x) for x in df_old["instance"])
             budget.preload(n, df_old)
             if done_instances:
@@ -633,7 +665,7 @@ def run_comparison_elicitation(
             if i in done_instances:
                 print(f"[n={n}] instance {i}: already done, skip")
                 continue
-            W = get_weights(w_type, n, i)
+            W = instances[i]["W"]
             cost_matrix = cost_matrices[i]
 
             # ============ SETUP (ONCE PER INSTANCE) ============
@@ -644,7 +676,7 @@ def run_comparison_elicitation(
                     print(f"[n={n}] Setup budget exceeded -> remaining instances skipped")
                     break
                 start_setup = time.time()
-                X_dict_precomputed = compute_solution_sets_once(cost_matrix)
+                X_dict_precomputed = compute_solution_sets_once(cost_matrix, x_method)
                 elapsed_setup = time.time() - start_setup
                 print(f"[n={n}] instance {i}: setup {elapsed_setup:.1f}s "
                       f"(cumul {budget.get_setup_time(n) + elapsed_setup:.0f}s / {budget.setup_total_budget:.0f}s)")
@@ -652,6 +684,9 @@ def run_comparison_elicitation(
 
             row_accumulated = {
                 "w_type": w_type,
+                "instance_tag": tag,
+                "gen_inst": gen_inst,
+                "x_method": x_method,
                 "n": n,
                 "seed": seed,
                 "instance": i,
@@ -701,17 +736,19 @@ def run_comparison_elicitation(
                     row_accumulated[f"{variant_label}_nb_sols_final"] = row.get(f"{variant_label}_nb_sols_final", np.nan)
                     row_accumulated["nb_sols_raw"] = row.get("nb_sols_raw", np.nan)
                     print(f" OK")
-                    
-                # Exact (same for all variants, but only store once)
-                if "exact" in methods_to_run and "exact_time" not in row_accumulated:
-                    row_accumulated["exact_time"] = row.get("exact_time", np.nan)
-                    row_accumulated["exact_sol"] = row.get("exact_sol", np.nan)
-                    row_accumulated["exact_value"] = row.get("exact_value", np.nan)
-                
 
+            # Exact : optimum lu dans les resultats actuels, puis ratio de chaque variante
+            exact_value = (exact_value_for(cost_matrix, W, tag, w_type, n, seed, i, exact_by_hash, exact_by_key)
+                           if "exact" in methods_to_run else np.nan)
+            row_accumulated["exact_value"] = exact_value
+            for v in VARIANTS:
+                value = row_accumulated.get(f"min_sum_{v}_value", np.nan)
+                row_accumulated[f"min_sum_{v}_ratio"] = (value / exact_value
+                                                         if exact_value and not np.isnan(exact_value) else np.nan)
+                
             # ← ONE UPSERT per instance
             rows.append(row_accumulated)
-            key_cols = ["w_type", "n", "seed", "instance"]
+            key_cols = ["instance_tag", "x_method", "w_type", "n", "seed", "instance"]
             _upsert_parquet(row_accumulated, output_path, key_cols=key_cols)
             print(f"    Instance {i} saved.")
         
@@ -730,34 +767,25 @@ def run_comparison_elicitation(
 
 
 def print_comparison(df: pd.DataFrame):
-    pd.set_option("display.width", 160)
-
-    agg = df.groupby(["w_type", "n"]).agg(
-        instances=("instance", "count"),
-        min_sum_time=("min_sum_time", "mean"),
-        exact_time=("exact_time", "mean"),
-        ratio_ms_mean=("min_sum_ratio", "mean"),
-        ratio_ms_max=("min_sum_ratio", "max"),
-        n_exact=("exact_value", lambda s: s.notna().sum()),
-        n_ms=("min_sum_value", lambda s: s.notna().sum()),
-        nb_sols_mean=("nb_sols", "mean"),
-    ).reset_index()
-
-    for w_type in agg["w_type"].unique():
-        sub = agg[agg["w_type"] == w_type].sort_values("n")
-        print(f"\n{'='*110}\n{w_type}\n{'='*110}")
-        print(f"{'n':>5} {'inst':>5} | {'n_ms':>5}  {'n_exact':>7} | {'|X|':>8} | "
-              f"{'t_ms':>9} {'t_exact':>9} | "
-              f"{'ratio_ms':>10} {'max':>7} ")
-        for _, r in sub.iterrows():
-            def fmt(v):
-                return "  --  " if np.isnan(v) else f"{v:.4f}"
-            print(f"{int(r.n):>5} {int(r.instances):>5} | "
-                  f"{int(r.n_ms):>5} {int(r.n_exact):>7} | {fmt(r.nb_sols_mean):>8} | "
-                  f"{fmt(r.min_sum_time):>9} {fmt(r.exact_time):>9} | "
-                  f"{fmt(r.ratio_ms_mean):>10} {fmt(r.ratio_ms_max):>7} ")
-
-    print(f"\n{'='*110}\n{len(df)} runs total")
+    """Par (famille, poids, n) et par variante : nombre de questions, temps, ratio a l'exact."""
+    pd.set_option("display.width", 200)
+    if df.empty:
+        print("Aucun resultat.")
+        return
+    lines = []
+    for (tag, w_type, n), g in df.groupby(["instance_tag", "w_type", "n"]):
+        for v in VARIANTS:
+            lab = f"min_sum_{v}"
+            if f"{lab}_nb_q" not in g or g[f"{lab}_nb_q"].isna().all():
+                continue
+            lines.append({"famille": tag, "poids": w_type, "n": n, "variante": v,
+                          "instances": int(g[f"{lab}_nb_q"].notna().sum()),
+                          "|X| moy.": g["nb_sols_raw"].mean(),
+                          "questions moy.": g[f"{lab}_nb_q"].mean(),
+                          "temps moy. (s)": g[f"{lab}_time"].mean(),
+                          "ratio moy.": g[f"{lab}_ratio"].mean(),
+                          "ratio max": g[f"{lab}_ratio"].max()})
+    print(pd.DataFrame(lines).round(4).to_string(index=False))
     
 
 
@@ -765,7 +793,19 @@ def print_comparison(df: pd.DataFrame):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--n-values", type=int, nargs="+", default=[10, 20, 30])
-    parser.add_argument("--w-type", default="s_gini_1.5_weights")
+    parser.add_argument("--w-type", default="linear_weights")
+    parser.add_argument("--x-method", choices=list(X_METHODS), default="v2",
+                        help="solutions candidates : seuils de Min-Lorenz v1 (max(c, t)) ou v2 (max(c - t, 0))")
+    parser.add_argument("--gen-inst", choices=GEN_INST, default="uniform")
+    parser.add_argument("--factors", type=float, nargs="+", default=FACTORS)
+    parser.add_argument("--prop", type=float, nargs="+", default=PROP)
+    parser.add_argument("--coef", type=float, default=COEF)
+    parser.add_argument("--k", type=int, default=K_HEAVY)
+    parser.add_argument("--rho", type=float, default=NORTA_RHO)
+    parser.add_argument("--rho-col", type=float, default=NORTA_RHO_COL)
+    parser.add_argument("--norta-alpha", type=float, default=NORTA_ALPHA)
+    parser.add_argument("--exact-dir", nargs="+", default=["../results/assignment"],
+                        help="dossier(s) des resultats exacts (exact_n*.csv, exact_warm_start_n*.csv)")
     parser.add_argument("--nb-instances", type=int, default=30)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--time-limit", type=float, default=3600.0,
@@ -780,20 +820,22 @@ if __name__ == "__main__":
                          help="last instance to process (not included). Default = nb_instances.")
     parser.add_argument("--output", default=None,
                          help="output file path. Default: elicitation_<w_type>.parquet")
-    parser.add_argument("--exact-cache-dir", default="../../results/",
-                         help="directory for exact method cache.")
     parser.add_argument("--no-resume", action="store_true",
                          help="recalculate even if instances are already present in the parquet file.")
     
     args = parser.parse_args()
     
+    gen_params = dict(factors=args.factors, prop=args.prop, coef=args.coef, k=args.k,
+                      rho=args.rho, rho_col=args.rho_col, norta_alpha=args.norta_alpha)
+    tag = instance_tag(args.gen_inst, **gen_params)
     output_path = args.output
     if output_path is None:
+        base = f"../results/assignment/elicitation/{tag}/elicitation_{args.x_method}_{args.w_type}"
         if args.instance_start != 0 or args.instance_end is not None:
             end = args.instance_end if args.instance_end is not None else args.nb_instances
-            output_path = f"../../results/elicitation/elicitation_{args.w_type}_inst{args.instance_start}-{end}.parquet"
+            output_path = f"{base}_inst{args.instance_start}-{end}.parquet"
         else:
-            output_path = f"../../results/elicitation/elicitation_{args.w_type}.parquet"
+            output_path = f"{base}.parquet"
     
     methods = set(args.methods.split(",")) if args.methods else None
     
@@ -807,9 +849,13 @@ if __name__ == "__main__":
         instance_start=args.instance_start,
         instance_end=args.instance_end,
         output_path=output_path,
-        setup_limit_seconds=1800.0,
-        variant_limit_seconds=1800.0,
+        setup_limit_seconds=1900.0,
+        variant_limit_seconds=1900.0,
         resume=not args.no_resume,
+        gen_inst=args.gen_inst,
+        gen_params=gen_params,
+        x_method=args.x_method,
+        exact_dirs=args.exact_dir,
     )
     print_comparison(df)
 
