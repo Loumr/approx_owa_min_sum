@@ -1,4 +1,5 @@
 run_files/*
+elicitation/run_files/*
 OAR.*.stderr
 OAR.*.stdout
 *.xlsx
