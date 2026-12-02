@@ -10,7 +10,6 @@ import os
 
 
 from tools import get_sols_min_lorenz_v2
-from k_fowama import _upsert_parquet
 from instance_generator import (COEF, FACTORS, GEN_INST, K_HEAVY, NORTA_ALPHA, NORTA_RHO,
                                 NORTA_RHO_COL, PROP, generate_instances_by_type, instance_tag)
 from instance_store import instance_fingerprint
@@ -639,7 +638,7 @@ def run_comparison_elicitation(
     rows = []
     for n in n_values:
         if output_path is None:
-            output_path = f"../../results/assignment/elicitation/{tag}/elicitation_{x_method}_{w_type}.parquet"
+            output_path = f"../results/assignment/elicitation/{tag}/elicitation_{x_method}_{w_type}.parquet"
         out_dir = os.path.dirname(output_path)
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
@@ -830,7 +829,7 @@ if __name__ == "__main__":
     tag = instance_tag(args.gen_inst, **gen_params)
     output_path = args.output
     if output_path is None:
-        base = f"../../results/assignment/elicitation/{tag}/elicitation_{args.x_method}_{args.w_type}"
+        base = f"../results/assignment/elicitation/{tag}/elicitation_{args.x_method}_{args.w_type}"
         if args.instance_start != 0 or args.instance_end is not None:
             end = args.instance_end if args.instance_end is not None else args.nb_instances
             output_path = f"{base}_inst{args.instance_start}-{end}.parquet"
