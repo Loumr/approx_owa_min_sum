@@ -519,7 +519,7 @@ def best_solution(X, VECT_AGREG, fct):
 
 
 def run_one_elicitation(cost_matrix, VECT_AGREG, n, instance, seed, fct, threshold, budget, w_type, variant="no filter",
-                        methods=None, exact_cache_path=None, prune=True, rng_seed=seed * 100_000 + instance,
+                        methods=None, exact_cache_path=None, prune=True,
                         X_dict_precomputed=None):
     """
     Run elicitation for ONE instance and ONE variant (no filter, k_sum_no_del, k_sum_del) and optionally the exact method.
@@ -557,7 +557,7 @@ def run_one_elicitation(cost_matrix, VECT_AGREG, n, instance, seed, fct, thresho
         # The outer loop in run_comparison_elicitation() calls this once per variant
         elicit_results = run_elicitation_variant(
             cost_matrix, VECT_AGREG, X_dict, variant, threshold, fct, 
-            delete_sols=(variant == 'k_sum_del'),
+            delete_sols=(variant == 'k_sum_del'), rng_seed=seed * 100_000 + instance,
             prune=True
         )
         
