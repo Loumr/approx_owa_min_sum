@@ -349,3 +349,4 @@ def unique_solutions(X):
     ids = [x.id for x in out]
     if len(set(ids)) != len(ids):
         raise ValueError("Assignment ids are not unique in X: build X with unique ids.")
+    return out
