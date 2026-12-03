@@ -282,7 +282,7 @@ def get_sols_min_lorenz(cost_matrix, X=None):
     :return: List of Assignment objects (one per distinct minimizer).
     """
     if X is None:
-        X = get_sols_min_sum(cost_matrix)
+        X = get_sols_min_sum_v2(cost_matrix)
 
     costs = cost_matrix.copy()
     rows = np.arange(np.shape(costs)[0])
