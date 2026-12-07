@@ -829,7 +829,8 @@ if __name__ == "__main__":
     tag = instance_tag(args.gen_inst, **gen_params)
     output_path = args.output
     if output_path is None:
-        base = f"../results/assignment/elicitation/{tag}/elicitation_{args.x_method}_{args.w_type}"
+        n_tag = "n" + "-".join(str(n) for n in args.n_values)
+        base = f"../results/assignment/elicitation/{tag}/elicitation_{args.x_method}_{args.w_type}_{n_tag}"
         if args.instance_start != 0 or args.instance_end is not None:
             end = args.instance_end if args.instance_end is not None else args.nb_instances
             output_path = f"{base}_inst{args.instance_start}-{end}.parquet"
