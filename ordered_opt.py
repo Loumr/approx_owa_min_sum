@@ -10,8 +10,7 @@ import scipy.optimize as opt
 import pandas as pd
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from instance_generator import (COEF, FACTORS, GEN_INST, K_HEAVY, PROP, _fmt_list, generate_instances_by_type, instance_tag)
-
+from instance_generator import (COEF, FACTORS, GEN_INST, K_HEAVY, NORTA_ALPHA, NORTA_RHO, NORTA_RHO_COL, PROP, _fmt_list, generate_instances_by_type, instance_tag)
 from itertools import combinations_with_replacement
 
 from resume import RERUN_MODES, append_row, prepare_resume
@@ -443,14 +442,15 @@ def solve_one(instance, delta, eps, deadline, loop=False, alpha=0.0):
 def test_approx_assign(n, delta, eps, w_type, nb_instances, save=True, seed=0,
                        results_dir="../results/assignment", save_solutions=True,
                        n_workers=None, time_limit=None, rerun="unfinished", loop=False, alpha=0.0, gen_inst="uniform",
-                       factors=FACTORS, prop=PROP, coef=COEF, k=K_HEAVY):
-    tag = instance_tag(gen_inst, factors, prop, coef)  # also validates gen_inst
+                       factors=FACTORS, prop=PROP, coef=COEF, k=K_HEAVY,
+                       rho=NORTA_RHO, rho_col=NORTA_RHO_COL, norta_alpha=NORTA_ALPHA):
+    tag = instance_tag(gen_inst, factors, prop, coef, k, rho, rho_col, norta_alpha)  # also validates gen_inst
     path = results_path(results_dir, n, delta, eps, w_type, loop, alpha, tag)
     done = set()
     if save:
         done = prepare_resume(path, rerun)
 
-    instances = generate_instances_by_type(gen_inst, n, nb_instances, w_type, seed, factors, prop, coef)
+        instances = generate_instances_by_type(gen_inst, n, nb_instances, w_type, seed, factors, prop, coef, k, rho, rho_col, norta_alpha)
         
     todo = [inst for inst in instances if str(inst["instance"]) not in done]
     n_workers = n_workers or n_available_cores()
@@ -488,6 +488,10 @@ def test_approx_assign(n, delta, eps, w_type, nb_instances, save=True, seed=0,
                 "factors": _fmt_list(factors) if gen_inst == "heterogene" else "",
                 "prop": _fmt_list(prop) if gen_inst == "heterogene" else "",
                 "coef": coef if gen_inst == "double_uniform" else "",
+                "k_heavy": k if gen_inst == "2_aff" else "",
+                "norta_rho": rho if gen_inst == "norta" else "",
+                "norta_rho_col": rho_col if gen_inst == "norta" else "",
+                "norta_alpha": norta_alpha if gen_inst == "norta" else "",
                 "time_limit_total_s": time_limit,
                 "n_workers": n_workers,
                 "guarantee": (1 + delta) * (1 + 2 * eps),
@@ -535,6 +539,14 @@ if __name__ == "__main__":
                         help="heterogene: probability of each multiplier, e.g. --prop 0.8 0.15 0.05")
     parser.add_argument("--coef", type=float, default=COEF,
                         help="double_uniform: prob = coef / n of drawing a cheap cost")
+    parser.add_argument("--k", type=int, default=K_HEAVY,
+                        help="2_aff: number of heavy agents in the cheapest assignment")
+    parser.add_argument("--rho", type=float, default=NORTA_RHO,
+                        help="norta: correlation between two rows (agents)")
+    parser.add_argument("--rho-col", type=float, default=NORTA_RHO_COL,
+                        help="norta: correlation between two columns (tasks)")
+    parser.add_argument("--norta-alpha", type=float, default=NORTA_ALPHA,
+                        help="norta: Beta(alpha, alpha) marginals; 1 = uniform marginals")
 
     args = parser.parse_args()
 
@@ -553,8 +565,9 @@ if __name__ == "__main__":
     dfs = [test_approx_assign(n=n, delta=args.delta, eps=args.eps, w_type=args.w_type,
                               nb_instances=args.nb_instances, save=True, seed=args.seed,
                               results_dir=results_dir, n_workers=args.workers,
-                              time_limit=time_limit, rerun=args.rerun, loop=args.loop, alpha=args.alpha, 
-                              gen_inst=args.gen_inst, factors=args.factors, prop=args.prop, coef=args.coef)
+                              time_limit=time_limit, rerun=args.rerun, loop=args.loop, alpha=args.alpha,
+                              gen_inst=args.gen_inst, factors=args.factors, prop=args.prop, coef=args.coef,
+                              k=args.k, rho=args.rho, rho_col=args.rho_col, norta_alpha=args.norta_alpha)
            for n in args.n]
 
     if args.output:
